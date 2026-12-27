@@ -108,23 +108,23 @@ export function runProcess(options: RunProcessOptions): Promise<ProcessOutcome> 
     let stdout = '';
     let settled = false;
     let deadlineTimer: NodeJS.Timeout | undefined;
-    let killTimer: NodeJS.Timeout | undefined;
 
     const finish = (outcome: ProcessOutcome) => {
       if (settled) return;
       settled = true;
       clearTimeout(deadlineTimer);
-      clearTimeout(killTimer);
       signal?.removeEventListener('abort', onAbort);
       resolve(outcome);
     };
 
     // SIGTERM first so the child can shut down cleanly, SIGKILL shortly after
     // for the case where it is wedged and will never honour a polite request.
+    // The SIGKILL is never cancelled: a timeout or abort resolves at once, long
+    // before the group is known to be gone, and signalling a dead group is a
+    // caught no-op.
     const terminate = () => {
       killProcessGroup(child, 'SIGTERM');
-      killTimer = setTimeout(() => killProcessGroup(child, 'SIGKILL'), SIGKILL_GRACE_MS);
-      killTimer.unref?.();
+      setTimeout(() => killProcessGroup(child, 'SIGKILL'), SIGKILL_GRACE_MS).unref();
     };
 
     function onAbort() {

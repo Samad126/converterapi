@@ -101,6 +101,16 @@ export function errorHandler() {
       ctx = undefined;
     }
 
+    // A connection that dies mid-upload reaches here as multer's "Request
+    // aborted". There is nobody to answer and nothing broke on this side, so it
+    // is not a 500. `req` is checked as well as the signal because multer can
+    // report the abort before the request's `close` has fired.
+    if (ctx && (ctx.controller.signal.aborted || (req.destroyed && !req.complete))) {
+      logRequest(ctx, 'client_gone');
+      await cleanup(ctx);
+      return;
+    }
+
     if (ctx) {
       // The single log line for a failed request, written where the response is
       // decided. `cause` carries the detail a developer needs - soffice's
