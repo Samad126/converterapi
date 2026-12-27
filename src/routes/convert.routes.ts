@@ -55,6 +55,8 @@ export function createConvertRouter(deps: ConvertControllerDeps): Router {
   );
   router.get('/convert/jobs/:id', controller.jobStatus);
   router.get('/convert/jobs/:id/download', controller.jobDownload);
+  // A POST with no body, so a closing page can send it without a preflight.
+  router.post('/convert/jobs/:id/discard', controller.jobDiscard);
 
   return router;
 }

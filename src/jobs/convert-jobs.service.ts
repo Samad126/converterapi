@@ -26,7 +26,7 @@ import { join } from 'node:path';
 import type { Request } from 'express';
 
 import { CONVERT_JOB_TTL_MS } from '../config.ts';
-import { AppError, Errors, type ErrorEnvelope } from '../errors.ts';
+import { AppError, ClientGoneError, Errors, type ErrorEnvelope } from '../errors.ts';
 import { removeWorkspace } from '../services/workspace.service.ts';
 
 export type ConvertJobStatus = 'queued' | 'running' | 'done' | 'failed';
@@ -35,6 +35,8 @@ export interface ConvertJob {
   readonly id: string;
   status: ConvertJobStatus;
   readonly workspace: string;
+  /** Aborted by `discardConvertJob`, to stop a conversion nobody wants. */
+  readonly controller: AbortController;
   resultPath?: string;
   contentType?: string;
   downloadName?: string;
@@ -60,6 +62,7 @@ export function createConvertJob(input: { workspace: string }): ConvertJob {
     id: randomUUID(),
     status: 'queued',
     workspace: input.workspace,
+    controller: new AbortController(),
     updatedAt: Date.now(),
   };
   jobs.set(job.id, job);
@@ -99,10 +102,29 @@ export function waitForConvertJobChange(job: ConvertJob, ms: number, req: Reques
 }
 
 /**
+ * The client is done with this job: it cancelled, closed the page, or has the
+ * result. The job is forgotten at once and its workspace removed - straight
+ * away if it has finished, otherwise as soon as the aborted conversion lets go
+ * of it (see `startConvertJob`).
+ */
+export async function discardConvertJob(id: string): Promise<void> {
+  const job = jobs.get(id);
+  if (!job) return;
+  jobs.delete(id);
+  const finished = job.status === 'done' || job.status === 'failed';
+  job.controller.abort(new ClientGoneError());
+  changed(job);
+  if (finished) await removeWorkspace(job.workspace).catch(() => {});
+}
+
+/**
  * Run the conversion in the background. Not awaited by the caller: the `202`
  * goes out first, which is the whole point.
  */
-export function startConvertJob(job: ConvertJob, produce: () => Promise<JobOutput>): void {
+export function startConvertJob(
+  job: ConvertJob,
+  produce: (signal: AbortSignal) => Promise<JobOutput>,
+): void {
   job.status = 'running';
   changed(job);
   // A job can wait behind others for a slot. Touching the workspace keeps the
@@ -111,7 +133,7 @@ export function startConvertJob(job: ConvertJob, produce: () => Promise<JobOutpu
 
   void (async () => {
     try {
-      const output = await produce();
+      const output = await produce(job.controller.signal);
       const resultPath = join(job.workspace, 'result.bin');
       const handle = await fsp.open(resultPath, 'w', 0o600);
       try {
@@ -133,6 +155,10 @@ export function startConvertJob(job: ConvertJob, produce: () => Promise<JobOutpu
       job.error = appError.toEnvelope().error;
       job.errorStatus = appError.status;
       await removeInputs(job.workspace);
+    }
+    if (job.controller.signal.aborted) {
+      await removeWorkspace(job.workspace).catch(() => {});
+      return;
     }
     void touch(job.workspace);
     changed(job);

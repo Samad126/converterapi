@@ -1386,6 +1386,25 @@ first — the same escape hatch `convert_to_docx` uses internally for a
 Type3-font PDF, whose existing "text" is exactly what corrupts a normal
 reader rather than being usable.
 
+**Use the job form for scans.** OCR routinely takes longer than the proxy in
+front of the hosted service will hold a quiet request open (Cloudflare: 125 s),
+so the same upload can be sent to `POST /pdf/ocr/jobs`. It answers `202` with
+a job id at once; poll `GET /convert/jobs/{id}` (`?wait=25` long-polls) and
+fetch `GET /convert/jobs/{id}/download` when `status` is `done`. A job may run
+for `CONVERT_JOB_TIMEOUT_MS`.
+
+`POST /convert/jobs/{id}/discard` (no body, always `204`) cancels a job and
+deletes its files; it applies to conversion jobs too. A client that simply
+disappears does not cancel anything, so send it on cancel, on page close and
+after downloading.
+
+```bash
+curl -F "file=@scan.pdf" https://converterapi.alakbaroff.com/pdf/ocr/jobs
+# {"id":"…","status":"running","statusUrl":"/convert/jobs/…"}
+curl "https://converterapi.alakbaroff.com/convert/jobs/<id>?wait=25"
+curl https://converterapi.alakbaroff.com/convert/jobs/<id>/download -o scan-searchable.pdf
+```
+
 ### POST /pdf/compress
 
 Shrinks a PDF's file size by recompressing its internal streams and images.

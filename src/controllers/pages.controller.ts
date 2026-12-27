@@ -23,8 +23,9 @@ import fsp from 'node:fs/promises';
 import { join } from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
 
-import { CONVERT_TIMEOUT_MS } from '../config.ts';
+import { CONVERT_JOB_TIMEOUT_MS, CONVERT_TIMEOUT_MS } from '../config.ts';
 import { ClientGoneError, Errors } from '../errors.ts';
+import { createConvertJob, startConvertJob } from '../jobs/convert-jobs.service.ts';
 import { downloadNameFor } from '../lib/download-name.ts';
 import { isPermutationOfAllPages, parsePageSelection } from '../lib/page-ranges.ts';
 import { BoundedQueue, RateLimiter } from '../lib/queue.ts';
@@ -93,6 +94,7 @@ export interface PagesController {
   repair: (req: Request, res: Response, next: NextFunction) => Promise<void>;
   compress: (req: Request, res: Response, next: NextFunction) => Promise<void>;
   ocr: (req: Request, res: Response, next: NextFunction) => Promise<void>;
+  ocrJob: (req: Request, res: Response, next: NextFunction) => void;
   formFields: (req: Request, res: Response, next: NextFunction) => Promise<void>;
   fillForm: (req: Request, res: Response, next: NextFunction) => Promise<void>;
   compare: (req: Request, res: Response, next: NextFunction) => Promise<void>;
@@ -554,31 +556,94 @@ export function createPagesController(deps: PagesControllerDeps): PagesControlle
     });
   };
 
+  /** The work of `/pdf/ocr`, shared by the synchronous endpoint and the job. */
+  async function ocrResult(input: {
+    file: Express.Multer.File;
+    workspace: string;
+    force: boolean;
+    timeoutMs: number;
+    signal: AbortSignal | undefined;
+  }): Promise<{ data: Buffer; downloadName: string }> {
+    const { file, workspace, force, timeoutMs, signal } = input;
+    await assertUploadsUsable([file]);
+
+    const outputPath = join(workspace, 'output.pdf');
+    const outcome = await runPdfEngine({
+      operation: 'ocr',
+      inputPath: file.path,
+      outputPath,
+      workspace,
+      deadline: Date.now() + timeoutMs,
+      signal,
+      force,
+    });
+    const data = await readPdfEngineOutput(outcome, outputPath);
+    return { data, downloadName: downloadNameFor(file.originalname ?? '', '.pdf') };
+  }
+
   const ocr: PagesController['ocr'] = async (req, res, next) => {
     const ctx = getContext(req);
     ctx.bytes = req.file?.size;
 
     await run(req, res, next, 'ocr', async () => {
       const file = requireSingleFile(req);
-      await assertUploadsUsable([file]);
       const force = parseBooleanField(req.body?.force, 'force', false);
-
-      const workspace = requireWorkspace(req);
-      const outputPath = join(workspace, 'output.pdf');
-      const outcome = await runPdfEngine({
-        operation: 'ocr',
-        inputPath: file.path,
-        outputPath,
-        workspace,
-        deadline: Date.now() + CONVERT_TIMEOUT_MS,
-        signal: ctx.controller.signal,
+      const { data, downloadName } = await ocrResult({
+        file,
+        workspace: requireWorkspace(req),
         force,
+        timeoutMs: CONVERT_TIMEOUT_MS,
+        signal: ctx.controller.signal,
       });
-      const result = await readPdfEngineOutput(outcome, outputPath);
-      const downloadName = downloadNameFor(file.originalname ?? '', '.pdf');
-
-      return { files: [{ name: downloadName, data: result }], archive: false, downloadName };
+      return { files: [{ name: downloadName, data }], archive: false, downloadName };
     });
+  };
+
+  /**
+   * `/pdf/ocr` without the wait inside one request: OCR of a scan routinely
+   * outlasts the proxy's read timeout. Status and download are the
+   * `/convert/jobs/{id}` endpoints - the job store does not care what made the
+   * result.
+   */
+  const ocrJob: PagesController['ocrJob'] = (req, res, next) => {
+    const ctx = getContext(req);
+    ctx.operation = 'ocr';
+    ctx.bytes = req.file?.size;
+
+    let file: Express.Multer.File;
+    let force: boolean;
+    let workspace: string;
+    try {
+      file = requireSingleFile(req);
+      force = parseBooleanField(req.body?.force, 'force', false);
+      workspace = requireWorkspace(req);
+    } catch (error) {
+      next(error);
+      return;
+    }
+    // The job owns the workspace from here - `requestContext()` would otherwise
+    // remove it as soon as the `202` is sent.
+    ctx.workspace = undefined;
+
+    const job = createConvertJob({ workspace });
+    startConvertJob(job, (signal) =>
+      queue.run(signal, async () => {
+        const { data, downloadName } = await ocrResult({
+          file,
+          workspace,
+          force,
+          timeoutMs: CONVERT_JOB_TIMEOUT_MS,
+          signal,
+        });
+        return { parts: [data], length: data.length, contentType: 'application/pdf', downloadName };
+      }),
+    );
+
+    res.setHeader('Content-Type', 'application/json');
+    res.status(202).end(
+      JSON.stringify({ id: job.id, status: job.status, statusUrl: `/convert/jobs/${job.id}` }),
+    );
+    logRequest(ctx, 'accepted', { status: 202 });
   };
 
   const formFields: PagesController['formFields'] = async (req, res, next) => {
@@ -750,6 +815,7 @@ export function createPagesController(deps: PagesControllerDeps): PagesControlle
     repair,
     compress,
     ocr,
+    ocrJob,
     formFields,
     fillForm: fillFormHandler,
     compare,

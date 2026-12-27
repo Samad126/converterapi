@@ -47,6 +47,7 @@ import { createWorkspace } from '../services/workspace.service.ts';
 import { cleanup, getContext, logRequest, type RequestContext } from '../middleware/request-context.ts';
 import {
   createConvertJob,
+  discardConvertJob,
   getConvertJob,
   startConvertJob,
   waitForConvertJobChange,
@@ -68,6 +69,7 @@ export interface ConvertController {
   jobStatus: (req: Request, res: Response) => Promise<void>;
   /** `GET /convert/jobs/{id}/download` */
   jobDownload: (req: Request, res: Response) => void;
+  jobDiscard: (req: Request, res: Response) => Promise<void>;
 }
 
 /** One finished conversion, as the bytes of the response that carries it. */
@@ -198,8 +200,8 @@ export function createConvertController(deps: ConvertControllerDeps): ConvertCon
    *
    * One file gives that file's own response (or its archive, for a raster
    * target); two or more give one ZIP holding every result - see the header
-   * comment. `isGone` is how the synchronous endpoint says "the socket
-   * closed"; the job endpoint has no socket to ask and passes `() => false`.
+   * comment. `isGone` says nobody wants the answer any more: the socket closed
+   * (synchronous endpoint) or the job was discarded.
    */
   async function produce(input: {
     uploads: Express.Multer.File[];
@@ -367,17 +369,17 @@ export function createConvertController(deps: ConvertControllerDeps): ConvertCon
     ctx.workspace = undefined;
 
     const job = createConvertJob({ workspace });
-    startConvertJob(job, async () => {
+    startConvertJob(job, async (signal) => {
       const output = await produce({
         uploads,
         targetId,
         files,
         ocr,
-        signal: undefined,
-        isGone: () => false,
+        signal,
+        isGone: () => signal.aborted,
         timeoutMs: CONVERT_JOB_TIMEOUT_MS,
       });
-      if (!output) throw Errors.internal('job conversion reported a departed client');
+      if (!output) throw new ClientGoneError();
       return output;
     });
 
@@ -446,7 +448,14 @@ export function createConvertController(deps: ConvertControllerDeps): ConvertCon
     });
   };
 
-  return { admit, validateTarget, prepareWorkspace, handle, handleJob, jobStatus, jobDownload };
+  const jobDiscard: ConvertController['jobDiscard'] = async (req, res) => {
+    const idParam = req.params.id;
+    // 204 whether or not the job still exists: either way it is gone now.
+    await discardConvertJob(typeof idParam === 'string' ? idParam : '');
+    res.status(204).end();
+  };
+
+  return { admit, validateTarget, prepareWorkspace, handle, handleJob, jobStatus, jobDownload, jobDiscard };
 }
 
 /**

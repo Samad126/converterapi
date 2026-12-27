@@ -17,6 +17,7 @@
  *   POST /pdf/repair         one PDF        -> the same PDF, rewritten to fix what qpdf can recover
  *   POST /pdf/compress       one PDF        -> the same PDF, recompressed by qpdf at `level`
  *   POST /pdf/ocr            one PDF        -> the same PDF with a searchable OCR text layer added
+ *   POST /pdf/ocr/jobs       the same as a background job, polled at `/convert/jobs/{id}`
  *   POST /pdf/form-fields    one PDF        -> JSON describing every AcroForm field
  *   POST /pdf/fill-form      one PDF        -> a PDF with `fields` filled in (optionally flattened)
  *   POST /pdf/compare        two PDFs       -> JSON, a per-page text diff
@@ -156,6 +157,15 @@ export function createPagesRouter(deps: PagesControllerDeps): Router {
     controller.prepareWorkspace,
     createSinglePdfUploadMiddleware(),
     controller.ocr,
+  );
+
+  // The same OCR as a background job, polled at `/convert/jobs/{id}`.
+  router.post(
+    '/pdf/ocr/jobs',
+    controller.admit,
+    controller.prepareWorkspace,
+    createSinglePdfUploadMiddleware(),
+    controller.ocrJob,
   );
 
   router.post(
